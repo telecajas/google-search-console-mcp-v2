@@ -25,21 +25,28 @@ Environment Variables:
 """
 
 import os
+import csv
+import io
 import json
+from contextvars import ContextVar
+from dataclasses import dataclass
+from functools import wraps
+from html import escape
+from zoneinfo import ZoneInfo
 import secrets
 import asyncio
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
-from pathlib import Path
+from typing import Optional
 from contextlib import asynccontextmanager
 
 # Web framework
-from fastapi import FastAPI, Request, HTTPException, Depends, Query, BackgroundTasks
-from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
+from fastapi import FastAPI, Request, HTTPException
+from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
 # Google OAuth
+from google.auth.exceptions import RefreshError
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
 from google.auth.transport.requests import Request as GoogleRequest
@@ -66,7 +73,8 @@ GOOGLE_REDIRECT_URI = os.environ.get("GOOGLE_REDIRECT_URI", "http://localhost:80
 # Server configuration
 SECRET_KEY = os.environ.get("SECRET_KEY", secrets.token_hex(32))
 DATABASE_PATH = os.environ.get("DATABASE_PATH", "gsc_tokens.db")
-BASE_URL = os.environ.get("BASE_URL", "http://localhost:8000")
+BASE_URL = os.environ.get("BASE_URL", "http://localhost:8000").rstrip("/")
+SEARCH_ZONE = ZoneInfo("America/Los_Angeles")
 
 # Scopes for Google Search Console
 SCOPES = [
@@ -162,13 +170,9 @@ def verify_oauth_state(state: str) -> bool:
     """Verify and consume OAuth state."""
     with get_db() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM oauth_states WHERE state = ?", (state,))
-        row = cursor.fetchone()
-        if row:
-            cursor.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
-            conn.commit()
-            return True
-        return False
+        cursor.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
+        conn.commit()
+        return cursor.rowcount == 1
 
 def cleanup_old_states():
     """Clean up OAuth states older than 10 minutes."""
@@ -248,12 +252,11 @@ async def home():
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
         <title>GSC MCP Server - Connect Claude to Google Search Console</title>
-        <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
         <style>
             * { margin: 0; padding: 0; box-sizing: border-box; }
             
             body {
-                font-family: 'Space Grotesk', system-ui, sans-serif;
+                font-family: system-ui, sans-serif;
                 background: #0a0a0f;
                 min-height: 100vh;
                 color: #e0e0e0;
@@ -271,13 +274,9 @@ async def home():
                     linear-gradient(rgba(0, 255, 136, 0.03) 1px, transparent 1px),
                     linear-gradient(90deg, rgba(0, 255, 136, 0.03) 1px, transparent 1px);
                 background-size: 50px 50px;
-                animation: gridMove 20s linear infinite;
+                pointer-events: none;
             }
             
-            @keyframes gridMove {
-                0% { transform: translate(0, 0); }
-                100% { transform: translate(50px, 50px); }
-            }
             
             .glow-orb {
                 position: fixed;
@@ -356,7 +355,7 @@ async def home():
             
             .subtitle {
                 font-size: 1.25rem;
-                color: #888;
+                color: #b0b0bb;
                 max-width: 600px;
                 margin: 0 auto 3rem;
                 line-height: 1.6;
@@ -386,7 +385,7 @@ async def home():
             
             .features {
                 display: grid;
-                grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+                grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
                 gap: 1.5rem;
                 margin-top: 6rem;
             }
@@ -417,7 +416,7 @@ async def home():
             }
             
             .feature-card p {
-                color: #888;
+                color: #b0b0bb;
                 line-height: 1.6;
             }
             
@@ -464,7 +463,7 @@ async def home():
             }
             
             .step p {
-                color: #888;
+                color: #b0b0bb;
                 font-size: 0.9rem;
             }
             
@@ -473,12 +472,28 @@ async def home():
                 padding: 2rem 0;
                 text-align: center;
                 border-top: 1px solid rgba(255, 255, 255, 0.08);
-                color: #666;
+                color: #a0a0a9;
             }
             
             footer a {
                 color: #00ff88;
                 text-decoration: none;
+            }
+
+            :focus-visible { outline: 3px solid white; outline-offset: 4px; }
+            @media (max-width: 600px) {
+                .container { padding: 1.25rem; }
+                header { margin-bottom: 1.5rem; }
+                h1 { font-size: clamp(1.9rem, 8vw, 2.5rem); }
+                .hero { padding: 1rem 0; }
+                .subtitle { font-size: 1.05rem; margin-bottom: 1.5rem; }
+                .btn-primary { padding: 1rem 1.25rem; }
+                .features, .how-it-works, footer { margin-top: 3rem; }
+                .glow-orb { display: none; }
+            }
+            @media (prefers-reduced-motion: reduce) {
+                .btn-primary, .feature-card { transition: none; }
+                .btn-primary:hover, .feature-card:hover { transform: none; }
             }
         </style>
     </head>
@@ -490,16 +505,16 @@ async def home():
         <div class="container">
             <header>
                 <a href="/" class="logo">
-                    <span>Ã°ÂÂÂ</span> GSC MCP
+                    <span>🔍</span> GSC MCP
                 </a>
             </header>
             
             <section class="hero">
-                <span class="badge">Ã¢ÂÂ¨ Now with OAuth 2.0</span>
+                <span class="badge">✨ Now with OAuth 2.0</span>
                 <h1>Connect Claude AI to<br>Google Search Console</h1>
                 <p class="subtitle">
                     Analyze your SEO data through natural conversations. 
-                    No API keys to manageÃ¢ÂÂjust sign in with Google and start chatting.
+                    Sign in with Google, then copy your private configuration into Claude Desktop.
                 </p>
                 <a href="/oauth/login" class="btn-primary">
                     <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
@@ -514,32 +529,32 @@ async def home():
             
             <section class="features">
                 <div class="feature-card">
-                    <div class="feature-icon">Ã°ÂÂÂ</div>
+                    <div class="feature-icon">📊</div>
                     <h3>Search Analytics</h3>
                     <p>Get detailed insights into your search performance, top queries, and click-through rates.</p>
                 </div>
                 <div class="feature-card">
-                    <div class="feature-icon">Ã°ÂÂÂ¯</div>
+                    <div class="feature-icon">🎯</div>
                     <h3>Keyword Opportunities</h3>
                     <p>Discover keywords where you're ranking but could improve with optimization.</p>
                 </div>
                 <div class="feature-card">
-                    <div class="feature-icon">Ã°ÂÂÂ</div>
+                    <div class="feature-icon">🔍</div>
                     <h3>URL Inspection</h3>
                     <p>Check indexing status, crawl errors, and rich results for any page.</p>
                 </div>
                 <div class="feature-card">
-                    <div class="feature-icon">Ã°ÂÂÂºÃ¯Â¸Â</div>
+                    <div class="feature-icon">🗺️</div>
                     <h3>Sitemap Management</h3>
                     <p>Submit, monitor, and manage your sitemaps directly through Claude.</p>
                 </div>
                 <div class="feature-card">
-                    <div class="feature-icon">Ã°ÂÂÂ±</div>
+                    <div class="feature-icon">📱</div>
                     <h3>Device Comparison</h3>
                     <p>Compare mobile vs desktop performance and identify optimization opportunities.</p>
                 </div>
                 <div class="feature-card">
-                    <div class="feature-icon">Ã°ÂÂÂ¤</div>
+                    <div class="feature-icon">📤</div>
                     <h3>Export Data</h3>
                     <p>Export your analytics data to CSV or JSON for further analysis.</p>
                 </div>
@@ -572,7 +587,7 @@ async def home():
             </section>
             
             <footer>
-                <p>Created by <a href="https://aminforoutan.com" target="_blank">Amin Foroutan</a> Ã¢ÂÂ¢ 
+                <p>Created by <a href="https://aminforoutan.com" target="_blank">Amin Foroutan</a> •
                 <a href="https://github.com/AminForou/google-search-console-mcp-v2" target="_blank">GitHub</a></p>
             </footer>
         </div>
@@ -614,13 +629,13 @@ async def oauth_login(request: Request):
 
 
 @app.get("/oauth/callback")
-async def oauth_callback(request: Request, code: str = None, state: str = None, error: str = None):
+def oauth_callback(request: Request, code: str = None, state: str = None, error: str = None):
     """Handle OAuth callback from Google."""
     
     if error:
         return HTMLResponse(
-            f"""<html><body style="background:#0a0a0f;color:#fff;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;">
-            <div style="text-align:center;"><h1 style="color:#ff4444;">Authentication Error</h1><p>{error}</p>
+            """<html><body style="background:#0a0a0f;color:#fff;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;">
+            <div style="text-align:center;"><h1 style="color:#ff4444;">Authentication Error</h1><p>Sign-in was cancelled or declined. Sign in again to continue.</p>
             <a href="/" style="color:#00ff88;">Try again</a></div></body></html>""",
             status_code=400
         )
@@ -635,7 +650,7 @@ async def oauth_callback(request: Request, code: str = None, state: str = None, 
     
     try:
         flow = get_oauth_flow()
-        flow.fetch_token(code=code)
+        flow.fetch_token(code=code, timeout=20)
         credentials = flow.credentials
         
         # Get user info
@@ -649,6 +664,7 @@ async def oauth_callback(request: Request, code: str = None, state: str = None, 
         # Store credentials
         cred_data = {
             "token": credentials.token,
+            "expiry": credentials.expiry.isoformat() if credentials.expiry else None,
             "refresh_token": credentials.refresh_token,
             "token_uri": credentials.token_uri,
             "client_id": credentials.client_id,
@@ -665,11 +681,10 @@ async def oauth_callback(request: Request, code: str = None, state: str = None, 
             <meta charset="UTF-8">
             <meta name="viewport" content="width=device-width, initial-scale=1.0">
             <title>Authentication Successful - GSC MCP Server</title>
-            <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono&display=swap" rel="stylesheet">
             <style>
                 * {{ margin: 0; padding: 0; box-sizing: border-box; }}
                 body {{
-                    font-family: 'Space Grotesk', system-ui, sans-serif;
+                    font-family: system-ui, sans-serif;
                     background: #0a0a0f;
                     min-height: 100vh;
                     color: #e0e0e0;
@@ -693,7 +708,7 @@ async def oauth_callback(request: Request, code: str = None, state: str = None, 
                     margin-bottom: 0.5rem;
                 }}
                 .email {{
-                    color: #888;
+                    color: #b0b0bb;
                 }}
                 .card {{
                     background: rgba(255, 255, 255, 0.03);
@@ -714,16 +729,17 @@ async def oauth_callback(request: Request, code: str = None, state: str = None, 
                     border: 1px solid rgba(0, 255, 136, 0.3);
                     padding: 1rem;
                     border-radius: 8px;
-                    font-family: 'JetBrains Mono', monospace;
+                    font-family: ui-monospace, monospace;
                     color: #00ff88;
-                    word-break: break-all;
-                    position: relative;
+                    display: flex;
+                    flex-wrap: wrap;
+                    align-items: center;
+                    justify-content: space-between;
+                    gap: 0.75rem;
+                    overflow-wrap: anywhere;
                 }}
                 .copy-btn {{
-                    position: absolute;
-                    right: 10px;
-                    top: 50%;
-                    transform: translateY(-50%);
+                    min-height: 44px;
                     background: rgba(0, 255, 136, 0.2);
                     border: none;
                     color: #00ff88;
@@ -742,10 +758,24 @@ async def oauth_callback(request: Request, code: str = None, state: str = None, 
                     overflow-x: auto;
                 }}
                 .code-block pre {{
-                    font-family: 'JetBrains Mono', monospace;
+                    font-family: ui-monospace, monospace;
                     font-size: 0.85rem;
                     color: #e0e0e0;
                     white-space: pre-wrap;
+                    margin-bottom: 1rem;
+                }}
+                .container {{ overflow-wrap: anywhere; }}
+                .copy-btn:focus-visible {{ outline: 3px solid white; outline-offset: 3px; }}
+                .copy-status {{ color: #e0e0e0; line-height: 1.5; }}
+                .copy-status:not(:empty) {{ margin-top: 0.75rem; }}
+                @media (max-width: 600px) {{
+                    body {{ padding: 1rem; }}
+                    .success-header {{ padding: 1rem 0; }}
+                    .card {{ padding: 1rem; }}
+                    .steps {{ margin-left: 0.5rem; }}
+                    .step {{ padding-left: 1.5rem; }}
+                    .code-block {{ padding: 0.75rem; }}
+                    .copy-btn {{ width: 100%; }}
                 }}
                 .warning {{
                     background: rgba(255, 193, 7, 0.1);
@@ -787,28 +817,29 @@ async def oauth_callback(request: Request, code: str = None, state: str = None, 
                     margin-bottom: 0.5rem;
                 }}
                 .step p {{
-                    color: #888;
+                    color: #b0b0bb;
                 }}
             </style>
         </head>
         <body>
             <div class="container">
                 <div class="success-header">
-                    <div class="success-icon">Ã¢ÂÂ</div>
+                    <div class="success-icon">✅</div>
                     <h1>Authentication Successful!</h1>
-                    <p class="email">Logged in as: {email}</p>
+                    <p class="email">Signed in as {escape(email)}</p>
                 </div>
                 
                 <div class="card">
-                    <h3>Ã°ÂÂÂ Your API Key</h3>
+                    <h3>🔑 Your API Key</h3>
                     <div class="api-key">
-                        {user_id}
-                        <button class="copy-btn" onclick="navigator.clipboard.writeText('{user_id}')">Copy</button>
+                        <code id="key">{user_id}</code>
+                        <button class="copy-btn" data-copy="key">Copy key</button>
                     </div>
+                    <p class="copy-status" role="status" id="key-status"></p>
                 </div>
                 
                 <div class="card">
-                    <h3>Ã¢ÂÂÃ¯Â¸Â Setup Instructions</h3>
+                    <h3>⚙️ Setup Instructions</h3>
                     <div class="steps">
                         <div class="step">
                             <h4>Open Claude Desktop Config</h4>
@@ -820,18 +851,20 @@ async def oauth_callback(request: Request, code: str = None, state: str = None, 
                         <div class="step">
                             <h4>Add This Configuration</h4>
                             <div class="code-block">
-                                <pre>{{
+                                <pre id="config">{{
   "mcpServers": {{
     "gscServer": {{
       "command": "npx",
       "args": [
         "-y",
         "mcp-remote",
-        "{BASE_URL}/mcp/{user_id}/sse"
+        "{escape(BASE_URL)}/mcp/{user_id}/sse"
       ]
     }}
   }}
 }}</pre>
+                                <button class="copy-btn" data-copy="config">Copy configuration</button>
+                                <p class="copy-status" role="status" id="config-status"></p>
                             </div>
                         </div>
                         <div class="step">
@@ -846,21 +879,41 @@ async def oauth_callback(request: Request, code: str = None, state: str = None, 
                 </div>
                 
                 <div class="warning">
-                    <span>Ã¢ÂÂ Ã¯Â¸Â</span>
+                    <span>⚠️</span>
                     <div>
                         <strong>Keep your API key secret!</strong>
                         <p>Anyone with this key can access your Google Search Console data.</p>
                     </div>
                 </div>
             </div>
+            <script>
+                document.querySelectorAll('[data-copy]').forEach(button => {{
+                    button.addEventListener('click', async () => {{
+                        const id = button.dataset.copy;
+                        const target = document.getElementById(id);
+                        const status = document.getElementById(id + '-status');
+                        try {{
+                            await navigator.clipboard.writeText(target.textContent);
+                            status.textContent = id === 'key' ? 'Key copied.' : 'Configuration copied.';
+                        }} catch {{
+                            const range = document.createRange();
+                            range.selectNodeContents(target);
+                            const selection = window.getSelection();
+                            selection.removeAllRanges();
+                            selection.addRange(range);
+                            status.textContent = 'Clipboard access was blocked. Use Copy on the selected text.';
+                        }}
+                    }});
+                }});
+            </script>
         </body>
         </html>
-        """)
+        """, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
         
-    except Exception as e:
+    except Exception:
         return HTMLResponse(
-            f"""<html><body style="background:#0a0a0f;color:#fff;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;">
-            <div style="text-align:center;max-width:500px;"><h1 style="color:#ff4444;">Authentication Failed</h1><p>{str(e)}</p>
+            """<html><body style="background:#0a0a0f;color:#fff;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;">
+            <div style="text-align:center;max-width:500px;"><h1 style="color:#ff4444;">Authentication Failed</h1><p>We could not finish connecting to Google. Start a new sign-in.</p>
             <a href="/" style="color:#00ff88;">Try again</a></div></body></html>""",
             status_code=500
         )
@@ -891,6 +944,7 @@ def get_user_credentials(user_id: str) -> Credentials:
     
     credentials = Credentials(
         token=cred_data["token"],
+        expiry=datetime.fromisoformat(cred_data["expiry"]) if cred_data.get("expiry") else None,
         refresh_token=cred_data.get("refresh_token"),
         token_uri=cred_data["token_uri"],
         client_id=cred_data["client_id"],
@@ -903,7 +957,16 @@ def get_user_credentials(user_id: str) -> Credentials:
         credentials.refresh(GoogleRequest())
         # Update stored token
         cred_data["token"] = credentials.token
-        save_user(user_id, user["email"], cred_data)
+        cred_data["expiry"] = credentials.expiry.isoformat() if credentials.expiry else None
+        # A concurrent revocation must remain in effect after a slow refresh.
+        with get_db() as conn:
+            saved = conn.execute(
+                "UPDATE users SET credentials = ? WHERE id = ? AND is_active = 1",
+                (json.dumps(cred_data), user_id),
+            )
+            if not saved.rowcount:
+                raise HTTPException(status_code=401, detail="Please sign in again.")
+            conn.commit()
     
     return credentials
 
@@ -926,17 +989,66 @@ def get_indexing_service_for_user(user_id: str):
 
 mcp = FastMCP("gsc-server-remote")
 
-# Current user context (thread-local in production)
-_current_user_id: Optional[str] = None
+# Every SSE connection and its worker threads inherit only their own user.
+_current_user_id = ContextVar("gsc_user_id", default=None)
 
-def set_current_user(user_id: str):
-    global _current_user_id
-    _current_user_id = user_id
 
 def get_current_user() -> str:
-    if not _current_user_id:
+    user_id = _current_user_id.get()
+    if not user_id:
         raise ValueError("No user context set")
-    return _current_user_id
+    return user_id
+
+
+class InvalidReport(ValueError):
+    """Validation message safe to display in the MCP client."""
+
+
+def google_tool(fn):
+    """Keep synchronous Google SDK, SQLite and report formatting off the SSE loop."""
+    @wraps(fn)
+    async def run(*args, **kwargs):
+        try:
+            return await asyncio.to_thread(fn, *args, **kwargs)
+        except InvalidReport as exc:
+            return f"Error: {exc}"
+        except (RefreshError, HTTPException):
+            return "Error: Sign in again to reconnect Google Search Console."
+        except HttpError as exc:
+            status = exc.resp.status
+            if status == 403:
+                return "Error: Check property access and API permissions in Google Search Console."
+            if status == 429:
+                return "Error: Google quota reached. Please try again later."
+            return f"Error: Google returned HTTP {status}. Check the property and request options."
+        except Exception:
+            # Raw SDK errors may include URLs, credentials or other private data.
+            return "Error: Could not confirm the Google request. Check the connection and request status."
+
+    return run
+
+
+def query_report(site_url, days, dimensions, limit):
+    """Use one inclusive Search Console date range and a validated request schema."""
+    if days < 1:
+        raise InvalidReport("Use at least one day.")
+    if not 1 <= limit <= 25000:
+        raise InvalidReport("Request between 1 and 25000 rows.")
+    if any(not dim for dim in dimensions) or len(set(dimensions)) != len(dimensions):
+        raise InvalidReport("Provide distinct, non-empty dimensions separated by commas.")
+    end = datetime.now(SEARCH_ZONE).date()
+    try:
+        start = end - timedelta(days=days - 1)
+    except OverflowError:
+        raise InvalidReport("Choose a shorter date range.") from None
+    request = {
+        "startDate": start.isoformat(),
+        "endDate": end.isoformat(),
+        "dimensions": dimensions,
+        "rowLimit": limit,
+    }
+    service = get_gsc_service_for_user(get_current_user())
+    return service.searchanalytics().query(siteUrl=site_url, body=request).execute()
 
 
 # =============================================================================
@@ -944,30 +1056,29 @@ def get_current_user() -> str:
 # =============================================================================
 
 @mcp.tool()
-async def list_properties() -> str:
+@google_tool
+def list_properties() -> str:
     """List all GSC properties for the authenticated user."""
-    try:
-        user_id = get_current_user()
-        service = get_gsc_service_for_user(user_id)
-        site_list = service.sites().list().execute()
-        sites = site_list.get("siteEntry", [])
+    user_id = get_current_user()
+    service = get_gsc_service_for_user(user_id)
+    site_list = service.sites().list().execute()
+    sites = site_list.get("siteEntry", [])
 
-        if not sites:
-            return "No Search Console properties found."
+    if not sites:
+        return "No Search Console properties found."
 
-        lines = ["# Your Search Console Properties\n"]
-        for site in sites:
-            site_url = site.get("siteUrl", "Unknown")
-            permission = site.get("permissionLevel", "Unknown")
-            lines.append(f"- {site_url} ({permission})")
+    lines = ["# Your Search Console Properties\n"]
+    for site in sites:
+        site_url = site.get("siteUrl", "Unknown")
+        permission = site.get("permissionLevel", "Unknown")
+        lines.append(f"- {site_url} ({permission})")
 
-        return "\n".join(lines)
-    except Exception as e:
-        return f"Error: {str(e)}"
+    return "\n".join(lines)
 
 
 @mcp.tool()
-async def get_search_analytics(site_url: str, days: int = 28, dimensions: str = "query") -> str:
+@google_tool
+def get_search_analytics(site_url: str, days: int = 28, dimensions: str = "query") -> str:
     """
     Get search analytics data for a property.
     
@@ -976,49 +1087,34 @@ async def get_search_analytics(site_url: str, days: int = 28, dimensions: str = 
         days: Number of days to look back (default: 28)
         dimensions: Dimensions to group by (query, page, device, country, date). Comma-separated.
     """
-    try:
-        user_id = get_current_user()
-        service = get_gsc_service_for_user(user_id)
-        
-        end_date = datetime.now().date()
-        start_date = end_date - timedelta(days=days)
-        dimension_list = [d.strip() for d in dimensions.split(",")]
-        
-        request = {
-            "startDate": start_date.strftime("%Y-%m-%d"),
-            "endDate": end_date.strftime("%Y-%m-%d"),
-            "dimensions": dimension_list,
-            "rowLimit": 25
-        }
-        
-        response = service.searchanalytics().query(siteUrl=site_url, body=request).execute()
-        
-        if not response.get("rows"):
-            return f"No data found for {site_url} in the last {days} days."
-        
-        lines = [f"# Search Analytics: {site_url}\n*Last {days} days*\n"]
-        
-        header = [d.capitalize() for d in dimension_list] + ["Clicks", "Impr", "CTR", "Pos"]
-        lines.append("| " + " | ".join(header) + " |")
-        lines.append("|" + "|".join(["---"] * len(header)) + "|")
-        
-        for row in response.get("rows", []):
-            data = [str(k)[:50] for k in row.get("keys", [])]
-            data.extend([
-                str(row.get("clicks", 0)),
-                str(row.get("impressions", 0)),
-                f"{row.get('ctr', 0) * 100:.1f}%",
-                f"{row.get('position', 0):.1f}"
-            ])
-            lines.append("| " + " | ".join(data) + " |")
-        
-        return "\n".join(lines)
-    except Exception as e:
-        return f"Error: {str(e)}"
+    dimension_list = [d.strip() for d in dimensions.split(",")]
+    response = query_report(site_url, days, dimension_list, 25)
+
+    if not response.get("rows"):
+        return f"No data found for {site_url} in the last {days} days."
+
+    lines = [f"# Search Analytics: {site_url}\n*Last {days} days*\n"]
+
+    header = [d.capitalize() for d in dimension_list] + ["Clicks", "Impr", "CTR", "Pos"]
+    lines.append("| " + " | ".join(header) + " |")
+    lines.append("|" + "|".join(["---"] * len(header)) + "|")
+
+    for row in response.get("rows", []):
+        data = [str(k)[:50] for k in row.get("keys", [])]
+        data.extend([
+            str(row.get("clicks", 0)),
+            str(row.get("impressions", 0)),
+            f"{row.get('ctr', 0) * 100:.1f}%",
+            f"{row.get('position', 0):.1f}"
+        ])
+        lines.append("| " + " | ".join(data) + " |")
+
+    return "\n".join(lines)
 
 
 @mcp.tool()
-async def get_performance_overview(site_url: str, days: int = 28) -> str:
+@google_tool
+def get_performance_overview(site_url: str, days: int = 28) -> str:
     """
     Get a performance overview for a property.
     
@@ -1026,44 +1122,29 @@ async def get_performance_overview(site_url: str, days: int = 28) -> str:
         site_url: The URL of the site in Search Console
         days: Number of days to look back (default: 28)
     """
-    try:
-        user_id = get_current_user()
-        service = get_gsc_service_for_user(user_id)
-        
-        end_date = datetime.now().date()
-        start_date = end_date - timedelta(days=days)
-        
-        request = {
-            "startDate": start_date.strftime("%Y-%m-%d"),
-            "endDate": end_date.strftime("%Y-%m-%d"),
-            "dimensions": [],
-            "rowLimit": 1
-        }
-        
-        response = service.searchanalytics().query(siteUrl=site_url, body=request).execute()
-        
-        if not response.get("rows"):
-            return f"No data found for {site_url}"
-        
-        row = response["rows"][0]
-        lines = [
-            f"# Performance Overview: {site_url}\n",
-            f"*Last {days} days*\n",
-            f"| Metric | Value |",
-            f"|--------|-------|",
-            f"| Clicks | {row.get('clicks', 0):,} |",
-            f"| Impressions | {row.get('impressions', 0):,} |",
-            f"| CTR | {row.get('ctr', 0) * 100:.2f}% |",
-            f"| Avg Position | {row.get('position', 0):.1f} |"
-        ]
-        
-        return "\n".join(lines)
-    except Exception as e:
-        return f"Error: {str(e)}"
+    response = query_report(site_url, days, [], 1)
+
+    if not response.get("rows"):
+        return f"No data found for {site_url}"
+
+    row = response["rows"][0]
+    lines = [
+        f"# Performance Overview: {site_url}\n",
+        f"*Last {days} days*\n",
+        f"| Metric | Value |",
+        f"|--------|-------|",
+        f"| Clicks | {row.get('clicks', 0):,} |",
+        f"| Impressions | {row.get('impressions', 0):,} |",
+        f"| CTR | {row.get('ctr', 0) * 100:.2f}% |",
+        f"| Avg Position | {row.get('position', 0):.1f} |"
+    ]
+
+    return "\n".join(lines)
 
 
 @mcp.tool()
-async def find_keyword_opportunities(
+@google_tool
+def find_keyword_opportunities(
     site_url: str,
     days: int = 28,
     min_impressions: int = 100,
@@ -1080,70 +1161,57 @@ async def find_keyword_opportunities(
         max_position: Maximum position (default: 20)
         min_position: Minimum position - exclude top rankings (default: 4)
     """
-    try:
-        user_id = get_current_user()
-        service = get_gsc_service_for_user(user_id)
-        
-        end_date = datetime.now().date()
-        start_date = end_date - timedelta(days=days)
-        
-        request = {
-            "startDate": start_date.strftime("%Y-%m-%d"),
-            "endDate": end_date.strftime("%Y-%m-%d"),
-            "dimensions": ["query", "page"],
-            "rowLimit": 5000
-        }
-        
-        response = service.searchanalytics().query(siteUrl=site_url, body=request).execute()
-        
-        if not response.get("rows"):
-            return f"No data found for {site_url}"
-        
-        opportunities = []
-        for row in response.get("rows", []):
-            position = row.get("position", 0)
-            impressions = row.get("impressions", 0)
-            
-            if min_position <= position <= max_position and impressions >= min_impressions:
-                ctr = row.get("ctr", 0)
-                potential = impressions * (1 - ctr) * (1 / position)
-                
-                opportunities.append({
-                    "query": row.get("keys", ["", ""])[0],
-                    "page": row.get("keys", ["", ""])[1],
-                    "clicks": row.get("clicks", 0),
-                    "impressions": impressions,
-                    "ctr": ctr,
-                    "position": position,
-                    "potential": potential
-                })
-        
-        opportunities.sort(key=lambda x: x["potential"], reverse=True)
-        
-        lines = [f"# Ã°ÂÂÂ¯ Keyword Opportunities: {site_url}"]
-        lines.append(f"*Last {days} days | Position {min_position}-{max_position} | Min {min_impressions} impressions*\n")
-        
-        if not opportunities:
-            lines.append("No opportunities found. Try adjusting the filters.")
-            return "\n".join(lines)
-        
-        lines.append(f"Found **{len(opportunities)}** opportunities. Top 20:\n")
-        lines.append("| Query | Position | Impressions | CTR | Clicks |")
-        lines.append("|-------|----------|-------------|-----|--------|")
-        
-        for opp in opportunities[:20]:
-            lines.append(
-                f"| {opp['query'][:40]} | {opp['position']:.1f} | {opp['impressions']:,} | "
-                f"{opp['ctr'] * 100:.1f}% | {opp['clicks']} |"
-            )
-        
+    if min_position < 0 or max_position < min_position or min_impressions < 0:
+        raise InvalidReport("Use non-negative filters and a maximum position at least as large as the minimum.")
+    response = query_report(site_url, days, ["query", "page"], 5000)
+
+    if not response.get("rows"):
+        return f"No data found for {site_url}"
+
+    opportunities = []
+    for row in response.get("rows", []):
+        position = row.get("position", 0)
+        impressions = row.get("impressions", 0)
+
+        if position > 0 and min_position <= position <= max_position and impressions >= min_impressions:
+            ctr = row.get("ctr", 0)
+            potential = impressions * (1 - ctr) * (1 / position)
+
+            opportunities.append({
+                "query": row.get("keys", ["", ""])[0],
+                "page": row.get("keys", ["", ""])[1],
+                "clicks": row.get("clicks", 0),
+                "impressions": impressions,
+                "ctr": ctr,
+                "position": position,
+                "potential": potential
+            })
+
+    opportunities.sort(key=lambda x: x["potential"], reverse=True)
+
+    lines = [f"# 🎯 Keyword Opportunities: {site_url}"]
+    lines.append(f"*Last {days} days | Position {min_position}-{max_position} | Min {min_impressions} impressions*\n")
+
+    if not opportunities:
+        lines.append("No opportunities found. Try adjusting the filters.")
         return "\n".join(lines)
-    except Exception as e:
-        return f"Error: {str(e)}"
+
+    lines.append(f"Found **{len(opportunities)}** opportunities. Top 20:\n")
+    lines.append("| Query | Position | Impressions | CTR | Clicks |")
+    lines.append("|-------|----------|-------------|-----|--------|")
+
+    for opp in opportunities[:20]:
+        lines.append(
+            f"| {opp['query'][:40]} | {opp['position']:.1f} | {opp['impressions']:,} | "
+            f"{opp['ctr'] * 100:.1f}% | {opp['clicks']} |"
+        )
+
+    return "\n".join(lines)
 
 
 @mcp.tool()
-async def get_top_pages(site_url: str, days: int = 28, limit: int = 20) -> str:
+@google_tool
+def get_top_pages(site_url: str, days: int = 28, limit: int = 20) -> str:
     """
     Get the top performing pages.
     
@@ -1152,46 +1220,30 @@ async def get_top_pages(site_url: str, days: int = 28, limit: int = 20) -> str:
         days: Number of days to analyze (default: 28)
         limit: Number of pages to return (default: 20)
     """
-    try:
-        user_id = get_current_user()
-        service = get_gsc_service_for_user(user_id)
-        
-        end_date = datetime.now().date()
-        start_date = end_date - timedelta(days=days)
-        
-        request = {
-            "startDate": start_date.strftime("%Y-%m-%d"),
-            "endDate": end_date.strftime("%Y-%m-%d"),
-            "dimensions": ["page"],
-            "rowLimit": limit,
-            "orderBy": [{"metric": "CLICK_COUNT", "direction": "descending"}]
-        }
-        
-        response = service.searchanalytics().query(siteUrl=site_url, body=request).execute()
-        
-        if not response.get("rows"):
-            return f"No page data found for {site_url}"
-        
-        lines = [f"# Ã°ÂÂÂ Top Pages: {site_url}\n*Last {days} days*\n"]
-        lines.append("| # | Page | Clicks | Impressions | CTR | Position |")
-        lines.append("|---|------|--------|-------------|-----|----------|")
-        
-        for i, row in enumerate(response.get("rows", []), 1):
-            page = row.get("keys", [""])[0]
-            display_page = page.replace(site_url.rstrip('/'), '')[:45] or page[:45]
-            
-            lines.append(
-                f"| {i} | {display_page} | {row.get('clicks', 0):,} | {row.get('impressions', 0):,} | "
-                f"{row.get('ctr', 0) * 100:.1f}% | {row.get('position', 0):.1f} |"
-            )
-        
-        return "\n".join(lines)
-    except Exception as e:
-        return f"Error: {str(e)}"
+    response = query_report(site_url, days, ["page"], limit)
+
+    if not response.get("rows"):
+        return f"No page data found for {site_url}"
+
+    lines = [f"# 📊 Top Pages: {site_url}\n*Last {days} days*\n"]
+    lines.append("| # | Page | Clicks | Impressions | CTR | Position |")
+    lines.append("|---|------|--------|-------------|-----|----------|")
+
+    for i, row in enumerate(response.get("rows", []), 1):
+        page = row.get("keys", [""])[0]
+        display_page = page.replace(site_url.rstrip('/'), '')[:45] or page[:45]
+
+        lines.append(
+            f"| {i} | {display_page} | {row.get('clicks', 0):,} | {row.get('impressions', 0):,} | "
+            f"{row.get('ctr', 0) * 100:.1f}% | {row.get('position', 0):.1f} |"
+        )
+
+    return "\n".join(lines)
 
 
 @mcp.tool()
-async def get_device_comparison(site_url: str, days: int = 28) -> str:
+@google_tool
+def get_device_comparison(site_url: str, days: int = 28) -> str:
     """
     Compare performance across devices (mobile, desktop, tablet).
     
@@ -1199,52 +1251,37 @@ async def get_device_comparison(site_url: str, days: int = 28) -> str:
         site_url: The URL of the site
         days: Number of days to analyze (default: 28)
     """
-    try:
-        user_id = get_current_user()
-        service = get_gsc_service_for_user(user_id)
-        
-        end_date = datetime.now().date()
-        start_date = end_date - timedelta(days=days)
-        
-        request = {
-            "startDate": start_date.strftime("%Y-%m-%d"),
-            "endDate": end_date.strftime("%Y-%m-%d"),
-            "dimensions": ["device"],
-            "rowLimit": 10
-        }
-        
-        response = service.searchanalytics().query(siteUrl=site_url, body=request).execute()
-        
-        if not response.get("rows"):
-            return f"No device data found for {site_url}"
-        
-        lines = [f"# Ã°ÂÂÂ± Device Comparison: {site_url}\n*Last {days} days*\n"]
-        
-        total_clicks = sum(row.get("clicks", 0) for row in response.get("rows", []))
-        
-        lines.append("| Device | Clicks | Share | Impressions | CTR | Position |")
-        lines.append("|--------|--------|-------|-------------|-----|----------|")
-        
-        icons = {"MOBILE": "Ã°ÂÂÂ±", "DESKTOP": "Ã°ÂÂÂ¥Ã¯Â¸Â", "TABLET": "Ã°ÂÂÂ²"}
-        
-        for row in response.get("rows", []):
-            device = row.get("keys", ["Unknown"])[0]
-            clicks = row.get("clicks", 0)
-            share = (clicks / total_clicks * 100) if total_clicks > 0 else 0
-            icon = icons.get(device.upper(), "")
-            
-            lines.append(
-                f"| {icon} {device} | {clicks:,} | {share:.1f}% | {row.get('impressions', 0):,} | "
-                f"{row.get('ctr', 0) * 100:.1f}% | {row.get('position', 0):.1f} |"
-            )
-        
-        return "\n".join(lines)
-    except Exception as e:
-        return f"Error: {str(e)}"
+    response = query_report(site_url, days, ["device"], 10)
+
+    if not response.get("rows"):
+        return f"No device data found for {site_url}"
+
+    lines = [f"# 📱 Device Comparison: {site_url}\n*Last {days} days*\n"]
+
+    total_clicks = sum(row.get("clicks", 0) for row in response.get("rows", []))
+
+    lines.append("| Device | Clicks | Share | Impressions | CTR | Position |")
+    lines.append("|--------|--------|-------|-------------|-----|----------|")
+
+    icons = {"MOBILE": "📱", "DESKTOP": "🖥️", "TABLET": "📲"}
+
+    for row in response.get("rows", []):
+        device = row.get("keys", ["Unknown"])[0]
+        clicks = row.get("clicks", 0)
+        share = (clicks / total_clicks * 100) if total_clicks > 0 else 0
+        icon = icons.get(device.upper(), "")
+
+        lines.append(
+            f"| {icon} {device} | {clicks:,} | {share:.1f}% | {row.get('impressions', 0):,} | "
+            f"{row.get('ctr', 0) * 100:.1f}% | {row.get('position', 0):.1f} |"
+        )
+
+    return "\n".join(lines)
 
 
 @mcp.tool()
-async def get_country_breakdown(site_url: str, days: int = 28, limit: int = 15) -> str:
+@google_tool
+def get_country_breakdown(site_url: str, days: int = 28, limit: int = 15) -> str:
     """
     Get traffic breakdown by country.
     
@@ -1253,50 +1290,34 @@ async def get_country_breakdown(site_url: str, days: int = 28, limit: int = 15) 
         days: Number of days to analyze (default: 28)
         limit: Number of countries to show (default: 15)
     """
-    try:
-        user_id = get_current_user()
-        service = get_gsc_service_for_user(user_id)
-        
-        end_date = datetime.now().date()
-        start_date = end_date - timedelta(days=days)
-        
-        request = {
-            "startDate": start_date.strftime("%Y-%m-%d"),
-            "endDate": end_date.strftime("%Y-%m-%d"),
-            "dimensions": ["country"],
-            "rowLimit": limit,
-            "orderBy": [{"metric": "CLICK_COUNT", "direction": "descending"}]
-        }
-        
-        response = service.searchanalytics().query(siteUrl=site_url, body=request).execute()
-        
-        if not response.get("rows"):
-            return f"No country data found for {site_url}"
-        
-        lines = [f"# Ã°ÂÂÂ Country Breakdown: {site_url}\n*Last {days} days*\n"]
-        
-        total_clicks = sum(row.get("clicks", 0) for row in response.get("rows", []))
-        
-        lines.append("| Country | Clicks | Share | Impressions | CTR | Position |")
-        lines.append("|---------|--------|-------|-------------|-----|----------|")
-        
-        for row in response.get("rows", []):
-            country = row.get("keys", ["Unknown"])[0]
-            clicks = row.get("clicks", 0)
-            share = (clicks / total_clicks * 100) if total_clicks > 0 else 0
-            
-            lines.append(
-                f"| {country} | {clicks:,} | {share:.1f}% | {row.get('impressions', 0):,} | "
-                f"{row.get('ctr', 0) * 100:.1f}% | {row.get('position', 0):.1f} |"
-            )
-        
-        return "\n".join(lines)
-    except Exception as e:
-        return f"Error: {str(e)}"
+    response = query_report(site_url, days, ["country"], limit)
+
+    if not response.get("rows"):
+        return f"No country data found for {site_url}"
+
+    lines = [f"# 🌍 Country Breakdown: {site_url}\n*Last {days} days*\n"]
+
+    total_clicks = sum(row.get("clicks", 0) for row in response.get("rows", []))
+
+    lines.append("| Country | Clicks | Share of shown clicks | Impressions | CTR | Position |")
+    lines.append("|---------|--------|-------|-------------|-----|----------|")
+
+    for row in response.get("rows", []):
+        country = row.get("keys", ["Unknown"])[0]
+        clicks = row.get("clicks", 0)
+        share = (clicks / total_clicks * 100) if total_clicks > 0 else 0
+
+        lines.append(
+            f"| {country} | {clicks:,} | {share:.1f}% | {row.get('impressions', 0):,} | "
+            f"{row.get('ctr', 0) * 100:.1f}% | {row.get('position', 0):.1f} |"
+        )
+
+    return "\n".join(lines)
 
 
 @mcp.tool()
-async def inspect_url(site_url: str, page_url: str) -> str:
+@google_tool
+def inspect_url(site_url: str, page_url: str) -> str:
     """
     Inspect a URL's indexing status.
     
@@ -1304,83 +1325,79 @@ async def inspect_url(site_url: str, page_url: str) -> str:
         site_url: The site in Search Console (use sc-domain:example.com for domain properties)
         page_url: The URL to inspect
     """
-    try:
-        user_id = get_current_user()
-        service = get_gsc_service_for_user(user_id)
-        
-        request = {"inspectionUrl": page_url, "siteUrl": site_url}
-        response = service.urlInspection().index().inspect(body=request).execute()
-        
-        if not response or "inspectionResult" not in response:
-            return f"No inspection data for {page_url}"
-        
-        inspection = response["inspectionResult"]
-        index_status = inspection.get("indexStatusResult", {})
-        
-        verdict = index_status.get("verdict", "UNKNOWN")
-        emoji = "Ã¢ÂÂ" if verdict == "PASS" else "Ã¢ÂÂ"
-        
-        lines = [
-            f"# URL Inspection: {page_url}\n",
-            f"## Status: {emoji} {verdict}\n",
-            f"**Coverage:** {index_status.get('coverageState', 'Unknown')}",
-            f"**Robots.txt:** {index_status.get('robotsTxtState', 'Unknown')}",
-            f"**Indexing:** {index_status.get('indexingState', 'Unknown')}"
-        ]
-        
-        if "lastCrawlTime" in index_status:
-            lines.append(f"**Last Crawl:** {index_status['lastCrawlTime']}")
-        
-        if "googleCanonical" in index_status:
-            lines.append(f"**Google Canonical:** {index_status['googleCanonical']}")
-        
-        return "\n".join(lines)
-    except Exception as e:
-        return f"Error: {str(e)}"
+    user_id = get_current_user()
+    service = get_gsc_service_for_user(user_id)
+
+    request = {"inspectionUrl": page_url, "siteUrl": site_url}
+    response = service.urlInspection().index().inspect(body=request).execute()
+
+    if not response or "inspectionResult" not in response:
+        return f"No inspection data for {page_url}"
+
+    inspection = response["inspectionResult"]
+    index_status = inspection.get("indexStatusResult", {})
+
+    verdict = index_status.get("verdict", "UNKNOWN")
+    emoji = "✅" if verdict == "PASS" else "❌"
+
+    lines = [
+        f"# URL Inspection: {page_url}\n",
+        f"## Status: {emoji} {verdict}\n",
+        f"**Coverage:** {index_status.get('coverageState', 'Unknown')}",
+        f"**Robots.txt:** {index_status.get('robotsTxtState', 'Unknown')}",
+        f"**Indexing:** {index_status.get('indexingState', 'Unknown')}"
+    ]
+
+    if "lastCrawlTime" in index_status:
+        lines.append(f"**Last Crawl:** {index_status['lastCrawlTime']}")
+
+    if "googleCanonical" in index_status:
+        lines.append(f"**Google Canonical:** {index_status['googleCanonical']}")
+
+    return "\n".join(lines)
 
 
 @mcp.tool()
-async def get_sitemaps(site_url: str) -> str:
+@google_tool
+def get_sitemaps(site_url: str) -> str:
     """
     List all sitemaps for a property.
     
     Args:
         site_url: The site in Search Console
     """
-    try:
-        user_id = get_current_user()
-        service = get_gsc_service_for_user(user_id)
-        
-        sitemaps = service.sitemaps().list(siteUrl=site_url).execute()
-        
-        if not sitemaps.get("sitemap"):
-            return f"No sitemaps found for {site_url}"
-        
-        lines = [f"# Sitemaps: {site_url}\n"]
-        lines.append("| Sitemap | URLs | Status |")
-        lines.append("|---------|------|--------|")
-        
-        for sitemap in sitemaps.get("sitemap", []):
-            path = sitemap.get("path", "Unknown").split("/")[-1][:35]
-            errors = sitemap.get("errors", 0)
-            status = "Ã¢ÂÂ" if errors == 0 else f"Ã¢ÂÂ Ã¯Â¸Â {errors} errors"
-            
-            url_count = "N/A"
-            if "contents" in sitemap:
-                for content in sitemap["contents"]:
-                    if content.get("type") == "web":
-                        url_count = str(content.get("submitted", 0))
-                        break
-            
-            lines.append(f"| {path} | {url_count} | {status} |")
-        
-        return "\n".join(lines)
-    except Exception as e:
-        return f"Error: {str(e)}"
+    user_id = get_current_user()
+    service = get_gsc_service_for_user(user_id)
+
+    sitemaps = service.sitemaps().list(siteUrl=site_url).execute()
+
+    if not sitemaps.get("sitemap"):
+        return f"No sitemaps found for {site_url}"
+
+    lines = [f"# Sitemaps: {site_url}\n"]
+    lines.append("| Sitemap | URLs | Status |")
+    lines.append("|---------|------|--------|")
+
+    for sitemap in sitemaps.get("sitemap", []):
+        path = sitemap.get("path", "Unknown").split("/")[-1][:35]
+        errors = int(sitemap.get("errors") or 0)
+        status = "✅" if errors == 0 else f"⚠️ {errors} errors"
+
+        url_count = "N/A"
+        if "contents" in sitemap:
+            for content in sitemap["contents"]:
+                if content.get("type") == "web":
+                    url_count = str(content.get("submitted", 0))
+                    break
+
+        lines.append(f"| {path} | {url_count} | {status} |")
+
+    return "\n".join(lines)
 
 
 @mcp.tool()
-async def submit_sitemap(site_url: str, sitemap_url: str) -> str:
+@google_tool
+def submit_sitemap(site_url: str, sitemap_url: str) -> str:
     """
     Submit a sitemap to Google.
     
@@ -1388,19 +1405,17 @@ async def submit_sitemap(site_url: str, sitemap_url: str) -> str:
         site_url: The site in Search Console
         sitemap_url: The full URL of the sitemap
     """
-    try:
-        user_id = get_current_user()
-        service = get_gsc_service_for_user(user_id)
-        
-        service.sitemaps().submit(siteUrl=site_url, feedpath=sitemap_url).execute()
-        
-        return f"Ã¢ÂÂ Sitemap submitted: {sitemap_url}\n\nGoogle will process it shortly."
-    except Exception as e:
-        return f"Error submitting sitemap: {str(e)}"
+    user_id = get_current_user()
+    service = get_gsc_service_for_user(user_id)
+
+    service.sitemaps().submit(siteUrl=site_url, feedpath=sitemap_url).execute()
+
+    return f"✅ Sitemap submitted: {sitemap_url}\n\nGoogle will process it shortly."
 
 
 @mcp.tool()
-async def request_indexing(url: str) -> str:
+@google_tool
+def request_indexing(url: str) -> str:
     """
     Request Google to crawl and index a URL.
     Note: Works best for JobPosting and BroadcastEvent pages.
@@ -1413,12 +1428,12 @@ async def request_indexing(url: str) -> str:
         service = get_indexing_service_for_user(user_id)
         
         body = {"url": url, "type": "URL_UPDATED"}
-        response = service.urlNotifications().publish(body=body).execute()
+        service.urlNotifications().publish(body=body).execute()
         
         lines = [
-            f"# Ã¢ÂÂ Indexing Request Submitted\n",
+            f"# ✅ Indexing Request Submitted\n",
             f"**URL:** {url}",
-            "\n## Ã¢ÂÂ Ã¯Â¸Â Note",
+            "\n## ⚠️ Note",
             "The Indexing API works best for JobPosting and BroadcastEvent pages.",
             "For other pages, Google may not immediately act on this request."
         ]
@@ -1427,19 +1442,18 @@ async def request_indexing(url: str) -> str:
     except HttpError as e:
         if e.resp.status == 403:
             return (
-                "Ã¢ÂÂ **Permission Denied**\n\n"
+                "❌ **Permission Denied**\n\n"
                 "The Indexing API requires:\n"
                 "1. Enable the Indexing API in Google Cloud Console\n"
                 "2. Verify site ownership in Search Console\n"
                 "3. Works primarily for JobPosting/BroadcastEvent pages"
             )
-        return f"Error: {str(e)}"
-    except Exception as e:
-        return f"Error: {str(e)}"
+        raise
 
 
 @mcp.tool()
-async def export_analytics(
+@google_tool
+def export_analytics(
     site_url: str,
     days: int = 28,
     dimensions: str = "query",
@@ -1456,117 +1470,114 @@ async def export_analytics(
         format: Export format - csv or json (default: csv)
         row_limit: Maximum rows (default: 500)
     """
-    try:
-        user_id = get_current_user()
-        service = get_gsc_service_for_user(user_id)
-        
-        end_date = datetime.now().date()
-        start_date = end_date - timedelta(days=days)
-        dimension_list = [d.strip() for d in dimensions.split(",")]
-        
-        request = {
-            "startDate": start_date.strftime("%Y-%m-%d"),
-            "endDate": end_date.strftime("%Y-%m-%d"),
-            "dimensions": dimension_list,
-            "rowLimit": min(row_limit, 25000)
-        }
-        
-        response = service.searchanalytics().query(siteUrl=site_url, body=request).execute()
-        
-        if not response.get("rows"):
-            return f"No data to export for {site_url}"
-        
-        rows = response.get("rows", [])
-        
-        if format.lower() == "json":
-            export_data = []
-            for row in rows:
-                item = {}
-                for i, dim in enumerate(dimension_list):
-                    item[dim] = row.get("keys", [])[i] if i < len(row.get("keys", [])) else ""
-                item["clicks"] = row.get("clicks", 0)
-                item["impressions"] = row.get("impressions", 0)
-                item["ctr"] = round(row.get("ctr", 0) * 100, 2)
-                item["position"] = round(row.get("position", 0), 1)
-                export_data.append(item)
-            
-            return f"```json\n{json.dumps(export_data, indent=2)}\n```"
-        
-        else:
-            csv_lines = []
-            header = dimension_list + ["clicks", "impressions", "ctr", "position"]
-            csv_lines.append(",".join(header))
-            
-            for row in rows:
-                values = []
-                for i, dim in enumerate(dimension_list):
-                    val = row.get("keys", [])[i] if i < len(row.get("keys", [])) else ""
-                    val = str(val).replace('"', '""')
-                    if ',' in val or '"' in val:
-                        val = f'"{val}"'
-                    values.append(val)
-                
-                values.extend([
-                    str(row.get("clicks", 0)),
-                    str(row.get("impressions", 0)),
-                    f"{row.get('ctr', 0) * 100:.2f}",
-                    f"{row.get('position', 0):.1f}"
-                ])
-                csv_lines.append(",".join(values))
-            
-            return f"```csv\n" + "\n".join(csv_lines) + "\n```"
-    
-    except Exception as e:
-        return f"Error: {str(e)}"
+    if format.lower() not in ("csv", "json"):
+        raise InvalidReport("Choose csv or json as the export format.")
+    dimension_list = [d.strip() for d in dimensions.split(",")]
+    response = query_report(site_url, days, dimension_list, min(row_limit, 25000))
+
+    if not response.get("rows"):
+        return f"No data to export for {site_url}"
+
+    rows = response.get("rows", [])
+
+    if format.lower() == "json":
+        export_data = []
+        for row in rows:
+            item = {}
+            for i, dim in enumerate(dimension_list):
+                item[dim] = row.get("keys", [])[i] if i < len(row.get("keys", [])) else ""
+            item["clicks"] = row.get("clicks", 0)
+            item["impressions"] = row.get("impressions", 0)
+            item["ctr"] = round(row.get("ctr", 0) * 100, 2)
+            item["position"] = round(row.get("position", 0), 1)
+            export_data.append(item)
+
+        return f"```json\n{json.dumps(export_data, indent=2)}\n```"
+
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow([*dimension_list, "clicks", "impressions", "ctr", "position"])
+    for row in rows:
+        keys = row.get("keys", [])
+        writer.writerow([
+            *(keys[i] if i < len(keys) else "" for i in range(len(dimension_list))),
+            row.get("clicks", 0),
+            row.get("impressions", 0),
+            f"{row.get('ctr', 0) * 100:.2f}",
+            f"{row.get('position', 0):.1f}",
+        ])
+
+    return f"```csv\n{output.getvalue()}```"
 
 
 # =============================================================================
 # MCP SSE ENDPOINTS
 # =============================================================================
 
-# Per-user SSE transport registry (shared between GET /sse and POST /messages handlers)
-_user_sse_transports: dict = {}
+@dataclass
+class SessionGroup:
+    transport: SseServerTransport
+    connections: int = 0
+
+
+_user_sse_transports: dict[str, SessionGroup] = {}
+
+
+class MCPResponse(Response):
+    """Let the MCP transport own the ASGI response, without a second FastAPI reply."""
+    def __init__(self, handler):
+        super().__init__()
+        self.handler = handler
+
+    async def __call__(self, scope, receive, send):
+        await self.handler(scope, receive, send)
 
 
 @app.get("/mcp/{user_id}/sse")
-async def mcp_sse_endpoint(request: Request, user_id: str):
-    """SSE endpoint for MCP communication."""
-    
-    user = get_user(user_id)
-    if not user:
+async def mcp_sse_endpoint(user_id: str):
+    """Run each connection in its own context, even for simultaneous clients."""
+    if not await asyncio.to_thread(get_user, user_id):
         raise HTTPException(status_code=401, detail="Invalid API key. Please authenticate at /")
-    
-    set_current_user(user_id)
-    
-    sse = SseServerTransport(f"/mcp/{user_id}/messages")
-    _user_sse_transports[user_id] = sse
-    
-    try:
-        async with sse.connect_sse(request.scope, request.receive, request._send) as streams:
-            await mcp._mcp_server.run(
-                streams[0],
-                streams[1],
-                mcp._mcp_server.create_initialization_options()
-            )
-    finally:
-        _user_sse_transports.pop(user_id, None)
+
+    async def connect(scope, receive, send):
+        group = _user_sse_transports.get(user_id)
+        if group is None:
+            group = SessionGroup(SseServerTransport(f"/mcp/{user_id}/messages"))
+            _user_sse_transports[user_id] = group
+        group.connections += 1
+        token = _current_user_id.set(user_id)
+        try:
+            async with group.transport.connect_sse(scope, receive, send) as streams:
+                await mcp._mcp_server.run(
+                    streams[0], streams[1], mcp._mcp_server.create_initialization_options()
+                )
+        finally:
+            _current_user_id.reset(token)
+            group.connections -= 1
+            if not group.connections:
+                _user_sse_transports.pop(user_id, None)
+
+    return MCPResponse(connect)
+
+
+def is_active(user_id: str) -> bool:
+    # Validate every message without loading Google tokens or writing to SQLite.
+    with get_db() as conn:
+        return conn.execute(
+            "SELECT 1 FROM users WHERE id = ? AND is_active = 1", (user_id,)
+        ).fetchone() is not None
 
 
 @app.post("/mcp/{user_id}/messages")
-async def mcp_messages_endpoint(request: Request, user_id: str):
-    """Message endpoint for MCP - forwards messages to the active SSE transport."""
-    
-    user = get_user(user_id)
-    if not user:
+async def mcp_messages_endpoint(user_id: str):
+    """The SDK routes messages to the right session ID within this user's transport."""
+    if not await asyncio.to_thread(is_active, user_id):
         raise HTTPException(status_code=401, detail="Invalid API key")
-    
-    set_current_user(user_id)
-    
-    sse = _user_sse_transports.get(user_id)
-    if sse is None:
-        raise HTTPException(status_code=503, detail="No active SSE session. Connect to /mcp/{user_id}/sse first.")
-    
-    await sse.handle_post_message(request.scope, request.receive, request._send)
+    group = _user_sse_transports.get(user_id)
+    if group is None:
+        raise HTTPException(status_code=503, detail="No active session. Reconnect your MCP client.")
+
+    return MCPResponse(group.transport.handle_post_message)
 
 
 # =============================================================================
@@ -1629,7 +1640,7 @@ if __name__ == "__main__":
     import uvicorn
     
     print("\n" + "=" * 60)
-    print("Ã°ÂÂÂ GSC MCP Remote Server v2.0")
+    print("🚀 GSC MCP Remote Server v2.0")
     print("=" * 60)
     print("\nRequired environment variables:")
     print("  GOOGLE_CLIENT_ID     - Google OAuth client ID")
